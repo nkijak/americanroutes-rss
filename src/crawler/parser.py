@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
-from typing import List, TypeVar, NewType
+from typing import List, Optional, TypeVar, NewType
 from urllib.parse import urlparse
 from requests_cache import CachedSession
 from requests.adapters import HTTPAdapter
@@ -14,10 +14,26 @@ from bs4 import BeautifulSoup
 from tqdm import tqdm
 
 from dateutil.parser import parse as date_parse
+from dateutil.relativedelta import relativedelta
 
 
 BASE = "https://www.amroutes.org"
 OLD_GUID = "https://americanroutes.s3.amazonaws.com/shows/{show_id}.mp3"
+NY_TZ = ZoneInfo("America/New_York")
+MONTH_ABBR = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
 
 T = TypeVar("T")
 Html = NewType("Html", str)
@@ -56,29 +72,58 @@ class Episode:
             return show_id_hour
 
 
-def _parse_year(html: Html) -> List[Link]:
-    """Parses the {BASE}/{year} page, and returns the URLs to each month's archive page"""
-    soup = BeautifulSoup(html, "html.parser")
-    month_links = [
-        Link(f"{BASE}{mon.parent.get('href')}")
-        for mon in soup.find_all("strong")
-        if mon.parent.get("href")
-    ]
-    current_month = datetime.now().strftime("%B-%Y").lower()
-    current_link_guess = Link(f"{BASE}/{current_month}") 
+def _append_current_month_guesses(month_links: List[Link], now: datetime) -> None:
+    current_month = now.strftime("%B-%Y").lower()
+    current_link_guess = Link(f"{BASE}/{current_month}")
     if current_link_guess not in month_links:
         logging.info(f"didn't find {current_link_guess} in archives. Adding it")
         month_links.append(current_link_guess)
         month_links.append(Link(f"{current_link_guess}-1"))
+
+
+def _parse_year(
+    html: Html, year: Optional[int] = None, cutoff: Optional[datetime] = None
+) -> List[Link]:
+    """Parses the {BASE}/{year} page, and returns the URLs to each month's archive page"""
+    soup = BeautifulSoup(html, "html.parser")
+    month_links: List[Link] = []
+    for mon in soup.find_all("strong"):
+        href = mon.parent.get("href")
+        if not href:
+            continue
+        if cutoff is not None and year is not None:
+            month_num = MONTH_ABBR.get(mon.get_text(strip=True).upper()[:3])
+            if month_num is not None and (year, month_num) < (
+                cutoff.year,
+                cutoff.month,
+            ):
+                continue
+        month_links.append(Link(f"{BASE}{href}"))
+    now = datetime.now(tz=NY_TZ)
+    if year is None or year == now.year:
+        _append_current_month_guesses(month_links, now)
     return month_links
 
 
-def parse_month(html: Html) -> List[Link]:
+def parse_month(html: Html, cutoff: Optional[datetime] = None) -> List[Link]:
     soup = BeautifulSoup(html, "html.parser")
-    return [
-        Link(f'{BASE}{details.find("a", "blog-more-link").get("href")}')
-        for details in soup.find_all("div", "blog-item-text")
-    ]
+    links: List[Link] = []
+    for details in soup.find_all("div", "blog-item-text"):
+        if cutoff is not None:
+            time_tag = details.find("time", "blog-date")
+            if time_tag is not None:
+                try:
+                    post_date = date_parse(time_tag.get_text(strip=True)).replace(
+                        tzinfo=NY_TZ
+                    )
+                except (ValueError, TypeError):
+                    post_date = None
+                if post_date is not None and post_date < cutoff:
+                    continue
+        links.append(
+            Link(f'{BASE}{details.find("a", "blog-more-link").get("href")}')
+        )
+    return links
 
 
 def parse_episodes(show_html: Html) -> List[Episode]:
@@ -148,14 +193,30 @@ def _fetch_content(links: List[Link]) -> List[Html]:
     return bodies
 
 
-def pipeline(start_year: int = 2024) -> List[Episode]:
-    years = range(start_year, datetime.now().year + 1)
-    year_pages: List[Html] = _fetch_content([Link(f"{BASE}/{y}") for y in years])
+def pipeline(months_back: int = 2) -> List[Episode]:
+    now = datetime.now(tz=NY_TZ)
+    cutoff = (now - relativedelta(months=months_back)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    years = range(cutoff.year, now.year + 1)
 
-    month_links: List[Link] = __flatten([_parse_year(page) for page in year_pages])
+    month_links: List[Link] = []
+    current_year_found = False
+    for y in years:
+        year_pages: List[Html] = _fetch_content([Link(f"{BASE}/{y}")])
+        if y == now.year and year_pages:
+            current_year_found = True
+        for page in year_pages:
+            month_links.extend(_parse_year(page, year=y, cutoff=cutoff))
+    if not current_year_found:
+        _append_current_month_guesses(month_links, now)
+    month_links = list(dict.fromkeys(month_links))
     month_pages: List[Html] = _fetch_content(month_links)
 
-    show_links: List[Link] = __flatten([parse_month(page) for page in month_pages])
+    show_links: List[Link] = __flatten(
+        [parse_month(page, cutoff=cutoff) for page in month_pages]
+    )
     show_pages: List[Html] = _fetch_content(show_links)
 
-    return __flatten([parse_episodes(page) for page in show_pages])
+    episodes = __flatten([parse_episodes(page) for page in show_pages])
+    return [ep for ep in episodes if ep.date >= cutoff]
