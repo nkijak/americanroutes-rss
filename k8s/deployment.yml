@@ -17,6 +17,7 @@ spec:
       labels:
         app: americanroutes-feed
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: americanroutes
           image: 'registry.kinnack.com/americanroutes:latest'

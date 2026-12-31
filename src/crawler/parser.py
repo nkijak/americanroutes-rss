@@ -6,9 +6,10 @@ from datetime import datetime
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 from typing import List, TypeVar, NewType
+from urllib.parse import urlparse
 from requests_cache import CachedSession
 from requests.adapters import HTTPAdapter
-from requests.packages.urllib3.util.retry import Retry
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from tqdm import tqdm
 
@@ -113,21 +114,32 @@ def parse_episodes(show_html: Html) -> List[Episode]:
     return [Episode(**{**m, **p}) for m, p in zip(media, [params, params])]
 
 
+def _is_allowed_url(link: str) -> bool:
+    parsed = urlparse(link)
+    base = urlparse(BASE)
+    return parsed.scheme == base.scheme and parsed.netloc == base.netloc
+
+
 def _fetch_content(links: List[Link]) -> List[Html]:
     time.sleep(1)
     retry_strategy = Retry(total=4, status_forcelist=[429], backoff_factor=2)
     adapter = HTTPAdapter(max_retries=retry_strategy)
-    session = CachedSession("cachedir", backend="filesystem", cache_control=True)
+    session = CachedSession(
+        "cachedir", backend="filesystem", cache_control=True, serializer="json"
+    )
     session.mount("https://", adapter)
-    session.mount("http://", adapter)
 
     bodies = []
     for link in tqdm(links):
+        if not _is_allowed_url(link):
+            logging.warning(f"skipping disallowed url {link}")
+            continue
         response = session.get(
             link,
             headers={
                 "User-Agent": "Mozilla/5.0 (platform; rv:geckoversion) Gecko/geckotrail Firefox/firefoxversion"
             },
+            timeout=30,
         )
         if response.status_code // 100 == 2:
             bodies.append(Html(str(response.content, "utf-8")))
