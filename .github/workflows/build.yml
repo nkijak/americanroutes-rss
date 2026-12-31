@@ -6,15 +6,17 @@ on:
   schedule:
     # wednesday 1249 UTC to avoid high loads
     - cron: "49 12 * * 3"
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: restore detail files
         id: restore-detail-files
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           key: show-details
           path: "cachedir"
@@ -23,25 +25,24 @@ jobs:
         run: make init docker-build BIN="pipenv run "
 
       - name: save detail files
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           key: ${{ steps.restore-detail-files.outputs.cache-primary-key }}
           path: "cachedir"
 
       - name: Connect Tailscale
-        uses: tailscale/github-action@v2
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           #authkey: ${{ secrets.TS_AUTH_KEY }}
           tags: "tag:ci"
-          version: 1.52.0
 
       - name: push
         run: make ci-config docker-push
 
       - name: Kubernetes CLI (kubectl)
-        uses: tale/kubectl-action@v1
+        uses: tale/kubectl-action@a3b800d623aebc530384fe67de1b337332e23290 # v1
         with:
           base64-kube-config: ${{ secrets.K8S_CONFIG_B64 }}
 
