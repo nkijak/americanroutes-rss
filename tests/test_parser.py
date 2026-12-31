@@ -86,3 +86,156 @@ def test_show_details_cache():
         url="http://americanroutes.wwno.org/archives/show/1368/",
     )
     assert actual == expected
+
+
+def test_parse_year_filters_before_cutoff(monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2024, 4, 15, tzinfo=tz)
+
+    monkeypatch.setattr(parser, "datetime", FixedDatetime)
+    with open("tests/data/year.html", "rb") as html:
+        data = html.read()
+
+    actual = parser._parse_year(
+        data, year=2024, cutoff=datetime(2024, 3, 15, tzinfo=TZINFO)
+    )
+    assert actual == [
+        f"{parser.BASE}/march-2024",
+        f"{parser.BASE}/april-2024",
+    ]
+
+
+def test_parse_year_previous_year_skips_current_month_guess(monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 1, 15, tzinfo=tz)
+
+    monkeypatch.setattr(parser, "datetime", FixedDatetime)
+    html = '<a href="/nov-2024"><strong>NOV</strong></a><a href="/dec-2024"><strong>DEC</strong></a>'
+
+    actual = parser._parse_year(
+        html, year=2024, cutoff=datetime(2024, 11, 15, tzinfo=TZINFO)
+    )
+    assert actual == [
+        f"{parser.BASE}/nov-2024",
+        f"{parser.BASE}/dec-2024",
+    ]
+
+
+def test_parse_month_filters_before_cutoff():
+    with open("tests/data/month.html") as html:
+        actual = parser.parse_month(
+            html.read(), cutoff=datetime(2024, 3, 20, tzinfo=TZINFO)
+        )
+    expected = [
+        f"{parser.BASE}/march-2024/blog-post-title-one-dae5b-7txxs-r522b-k9ggb-2nwpd-5xxmj-zmwdy-gd6fr",
+        f"{parser.BASE}/march-2024/blog-post-title-one-dae5b-7txxs-r522b-k9ggb-2nwpd-5xxmj-zmwdy",
+    ]
+    assert actual == expected
+
+
+def test_pipeline_rolling_two_month_window(monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 30, 12, 0, tzinfo=tz)
+
+    fetched_batches = []
+
+    def fake_fetch(links):
+        fetched_batches.append(links)
+        if links == [f"{parser.BASE}/2026"]:
+            return [
+                '<a href="/sep-2026"><strong>SEP</strong></a>'
+                '<a href="/oct-2026"><strong>OCT</strong></a>'
+                '<a href="/dec-2026"><strong>DEC</strong></a>'
+            ]
+        if any(link.endswith("/oct-2026") for link in links):
+            return [
+                '<div class="blog-item-text">'
+                '<time class="blog-date">10/28/26</time>'
+                '<a class="blog-more-link" href="/oct-2026/old">Read More</a>'
+                "</div>"
+                '<div class="blog-item-text">'
+                '<time class="blog-date">10/30/26</time>'
+                '<a class="blog-more-link" href="/oct-2026/boundary">Read More</a>'
+                "</div>"
+                '<div class="blog-item-text">'
+                '<a class="blog-more-link" href="/oct-2026/no-date">Read More</a>'
+                "</div>"
+            ]
+        return ["old-ep", "boundary-ep", "new-ep"]
+
+    def fake_parse_episodes(page):
+        dates = {
+            "old-ep": datetime(2026, 10, 29, 1, tzinfo=TZINFO),
+            "boundary-ep": datetime(2026, 10, 30, 1, tzinfo=TZINFO),
+            "new-ep": datetime(2026, 12, 23, 1, tzinfo=TZINFO),
+        }
+        return [
+            parser.Episode(
+                title=page,
+                description="",
+                date=dates[page],
+                media_url=f"https://example.com/{page}.mp3",
+                url=f"{parser.BASE}/{page}",
+            )
+        ]
+
+    monkeypatch.setattr(parser, "datetime", FixedDatetime)
+    monkeypatch.setattr(parser, "_fetch_content", fake_fetch)
+    monkeypatch.setattr(parser, "parse_episodes", fake_parse_episodes)
+
+    episodes = parser.pipeline()
+
+    assert fetched_batches[0] == [f"{parser.BASE}/2026"]
+    assert fetched_batches[1] == [
+        f"{parser.BASE}/oct-2026",
+        f"{parser.BASE}/dec-2026",
+        f"{parser.BASE}/december-2026",
+        f"{parser.BASE}/december-2026-1",
+    ]
+    assert fetched_batches[2] == [
+        f"{parser.BASE}/oct-2026/boundary",
+        f"{parser.BASE}/oct-2026/no-date",
+    ]
+    assert [ep.title for ep in episodes] == ["boundary-ep", "new-ep"]
+
+
+def test_pipeline_year_boundary_and_missing_current_year_page(monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 2, 12, 0, tzinfo=tz)
+
+    fetched_batches = []
+
+    def fake_fetch(links):
+        fetched_batches.append(links)
+        if links == [f"{parser.BASE}/2026"]:
+            return [
+                '<a href="/oct-2026"><strong>OCT</strong></a>'
+                '<a href="/nov-2026"><strong>NOV</strong></a>'
+                '<a href="/dec-2026"><strong>DEC</strong></a>'
+            ]
+        if links == [f"{parser.BASE}/2027"]:
+            return []
+        return []
+
+    monkeypatch.setattr(parser, "datetime", FixedDatetime)
+    monkeypatch.setattr(parser, "_fetch_content", fake_fetch)
+
+    episodes = parser.pipeline()
+
+    assert fetched_batches[0] == [f"{parser.BASE}/2026"]
+    assert fetched_batches[1] == [f"{parser.BASE}/2027"]
+    assert fetched_batches[2] == [
+        f"{parser.BASE}/nov-2026",
+        f"{parser.BASE}/dec-2026",
+        f"{parser.BASE}/january-2027",
+        f"{parser.BASE}/january-2027-1",
+    ]
+    assert episodes == []
